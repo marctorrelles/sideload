@@ -180,7 +180,7 @@ describe('JobDO', () => {
     expect((await stub.view())!.status).toBe('done');
   });
 
-  it('pause stops work; resume continues; resolve writes; disconnect wipes yt token', async () => {
+  it('pause stops work; resume continues; resolve writes; disconnect wipes and revokes the yt token', async () => {
     // No Spotify interceptor yet: the first native tick fails on the un-mocked fetch, re-arms +5 s, and the item is still `queued`.
     await stub.start(payload(id));
     await stub.pause();
@@ -214,7 +214,16 @@ describe('JobDO', () => {
     const again = (await stub.view())!;
     expect(await stub.resolve(again.review[0]!.id, { action: 'manual', videoId: 'abcdefghijk' })).toEqual({ ok: true });
     expect((await stub.view())!.totals).toMatchObject({ moved: 0, matched: 1 });
+    let revoked = '';
+    fetchMock
+      .get('https://oauth2.googleapis.com')
+      .intercept({ path: '/revoke', method: 'POST' })
+      .reply(200, (o) => {
+        revoked = String(o.body);
+        return {};
+      });
     await stub.disconnect();
+    expect(revoked).toBe('token=GR');
     expect((await stub.view())!.ytConnected).toBe(false);
     expect(await stub.resolve(v.review[0]!.id, { action: 'skip' })).toEqual({ ok: false, error: 'not_reviewable' });
   });

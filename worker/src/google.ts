@@ -85,3 +85,8 @@ export async function refreshGoogle(
   if (!j.access_token) throw new GoogleError(j.error ?? 'refresh_failed');
   return { access: j.access_token, expiresAt: Date.now() + j.expires_in * 1000 };
 }
+/** Withdraws the user's consent at Google, which ends every token this app holds for the account. A token Google already dropped counts as done. */
+export async function revokeGoogle(refresh: string): Promise<void> {
+  const j = await post('https://oauth2.googleapis.com/revoke', { token: refresh });
+  if (j.error && j.error !== 'invalid_token') throw new GoogleError(j.error);
+}

@@ -5,7 +5,7 @@ import { DurableObject } from 'cloudflare:workers';
 import type { Env } from './env';
 import { seal, open } from './crypto';
 import { Spotify, SpotifyError, toTrack, type Tokens } from './spotify';
-import { refreshGoogle, GoogleError } from './google';
+import { refreshGoogle, revokeGoogle, GoogleError } from './google';
 import { InnerTube, ThrottleError, AuthError, NoChannelError, NotFoundError } from './innertube';
 import { buildQuery, cacheKey, pickBest, similarity } from './match';
 import { toCsv } from './csv';
@@ -237,7 +237,15 @@ export class JobDO extends DurableObject<Env> {
     if (this.job()?.status === 'running') await this.ctx.storage.setAlarm(Date.now());
   }
   async disconnect(): Promise<void> {
-    this.sql.exec('UPDATE job SET yt_tokens = NULL');
+    const sealed = this.job()?.yt_tokens;
+    if (!sealed) return;
+    this.sql.exec('UPDATE job SET yt_tokens = NULL'); // our copy goes first, whatever Google answers
+    try {
+      const g = await open<StartPayload['google']>(this.env.TOKEN_SECRET, sealed);
+      if (g) await revokeGoogle(g.refresh);
+    } catch (e) {
+      Sentry.captureException(e);
+    }
   }
 
   // ---------- RPC: reads ----------

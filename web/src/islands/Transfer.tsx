@@ -15,8 +15,9 @@ const FAILURE: Record<string, string> = {
     'Spotify or YouTube kept returning errors for a long time. Start another transfer in a while; matched songs are cached.',
   too_large: 'That is more than 25,000 songs. Split it into two transfers.',
   timeout:
-    'The transfer ran for 24 hours without finishing, so it was stopped. Start another one; matched songs are cached.',
+    'The transfer ran out of time, so it was stopped. YouTube may have been limiting new playlists on your account. Start another one; matched songs are cached.',
 };
+const clock = (at: number) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 const ACTIVE = ['fetching', 'matching', 'writing', 'verifying'];
 const GLYPH: Record<JobEventKind, string> = {
   read: '>',
@@ -234,13 +235,24 @@ export default function Transfer() {
                 <>
                   {n(totals.moved)} of {n(totals.tracks)} songs moved to YouTube Music ·{' '}
                   {job.throttledUntil
-                    ? `YouTube asked us to slow down, retrying at ${new Date(job.throttledUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                    ? job.playlistLimit
+                      ? 'waiting for YouTube'
+                      : `YouTube asked us to slow down, retrying at ${clock(job.throttledUntil)}`
                     : job.status === 'paused'
                       ? 'paused'
                       : eta(job.etaSeconds)}
                 </>
               )}
             </p>
+            {job.status === 'running' && job.playlistLimit && (
+              <p class="meta">
+                {job.playlistLimit.daily
+                  ? "Sideload has used up today's YouTube allowance for new playlists."
+                  : 'YouTube is limiting new playlists on your account.'}{' '}
+                Nothing is lost and there is nothing you need to do: the transfer continues on its own. Next try at{' '}
+                {clock(job.playlistLimit.until)}.
+              </p>
+            )}
             {failed && (
               <div class="actions">
                 <a class="btn" href="/connect">

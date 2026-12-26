@@ -110,6 +110,8 @@ export interface JobView {
   ratePerMin: number | null;
   etaSeconds: number | null;
   throttledUntil: number | null;
+  /** YouTube refuses new playlists until then (`daily`: our shared quota, otherwise the account's own limit). The rest goes on. */
+  playlistLimit: { until: number; daily: boolean } | null;
   ytConnected: boolean;
   searches: number;
   cacheHits: number;

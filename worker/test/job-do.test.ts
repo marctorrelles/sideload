@@ -180,6 +180,142 @@ describe('JobDO', () => {
     expect((await stub.view())!.status).toBe('done');
   });
 
+  it('passes over a refused playlist, moves the rest, and tries again once the wait is over', async () => {
+    const log = vi.spyOn(console, 'log');
+    const logged = (evt: string) =>
+      log.mock.calls
+        .map(String)
+        .filter((l) => l.includes(`"${evt}"`))
+        .map((l) => JSON.parse(l));
+    sp()
+      .intercept({ path: (p) => p.startsWith('/v1/playlists/') })
+      .reply(200, { total: 1, next: null, items: [entry('t1', 'Xtal')] })
+      .times(2);
+    music()
+      .intercept({ ...SEARCH, body: q('Xtal') })
+      .reply(200, songs);
+    music()
+      .intercept({ ...SEARCH, body: (b) => JSON.parse(String(b)).query === 'Aphex Twin' })
+      .reply(200, artists);
+    tv()
+      .intercept({ path: (p) => p.startsWith('/youtubei/v1/subscription/subscribe'), method: 'POST' })
+      .reply(200, {});
+    const refusal = { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Resource has been exhausted' };
+    let creates = 0;
+    data()
+      .intercept(CREATE)
+      .reply(429, () => (creates++, { error: { ...refusal, errors: [{ reason: 'rateLimitExceeded' }] } })); // once: a second try fails on the un-mocked fetch
+    const p = payload(id);
+    const [first] = p.selection.playlists;
+    await stub.start({
+      ...p,
+      selection: {
+        ...p.selection,
+        playlists: [first!, { ...first!, id: 'Q'.repeat(22), name: 'Second' }],
+        artists: [{ id: 'R1', name: 'Aphex Twin' }],
+      },
+    });
+    await until(stub, (v) => v.throttledUntil !== null);
+    const v = (await stub.view())!;
+    expect(creates).toBe(1); // the second playlist did not spend another 50 units on the same answer
+    expect(v.status).toBe('running');
+    expect(v.items.map((i) => [i.matched, i.status])).toEqual([
+      [1, 'matching'],
+      [1, 'matching'],
+      [0, 'done'],
+    ]);
+    expect(v.playlistLimit!.daily).toBe(false);
+    expect(v.playlistLimit!.until - Date.now()).toBeGreaterThan(55 * 60_000);
+    expect(logged('playlist_refused')).toEqual([
+      expect.objectContaining({
+        limit: 'account',
+        httpStatus: 429,
+        detail: 'rateLimitExceeded · RESOURCE_EXHAUSTED · Resource has been exhausted',
+        waitMinutes: 60,
+        playlistsCreated: 0,
+        playlistsRefused: 1,
+        playlistsWaiting: 2,
+        quotaUnits: 50,
+      }),
+    ]);
+
+    // a pause and resume does not spend a try either
+    await stub.pause();
+    await stub.resume();
+    await until(stub, (v) => v.throttledUntil !== null);
+    expect(creates).toBe(1);
+
+    let n = 0;
+    data()
+      .intercept(CREATE)
+      .reply(200, () => ({ id: `PL${++n}` }))
+      .times(2);
+    tv().intercept(EDIT).reply(200, captureAdds).times(2);
+    data()
+      .intercept(READBACK)
+      .reply(200, () => pageOf(added))
+      .times(2);
+    await runInDurableObject(stub, (_, state) =>
+      state.storage.sql.exec('UPDATE job SET throttled_until = 0, create_after = 0'),
+    );
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await settle(stub);
+    const done = (await stub.view())!;
+    expect(done.status).toBe('done');
+    expect(done.playlistLimit).toBeNull();
+    expect(done.totals.moved).toBe(3);
+    expect(logged('job_done')[0]).toMatchObject({
+      playlistsCreated: 2,
+      playlistsRefused: 1,
+      playlistsWaiting: 0,
+      quotaUnits: 152, // three creates and two read-backs
+    });
+    log.mockRestore();
+  });
+
+  it('gives a job YouTube has refused a playlist three days, any other one day, and says how far it got', async () => {
+    await stub.start(payload(id));
+    await stub.pause();
+    await sleep(50);
+    const age = (hours: number, refused: number) =>
+      runInDurableObject(stub, (_, state) =>
+        state.storage.sql.exec(
+          "UPDATE job SET status = 'paused', create_refused = ?, created_at = ?",
+          refused,
+          Date.now() - hours * 3600_000,
+        ),
+      );
+    await age(71, 1);
+    await runDurableObjectAlarm(stub);
+    expect((await stub.view())!.status).toBe('paused');
+    const log = vi.spyOn(console, 'log');
+    await age(73, 1);
+    await runDurableObjectAlarm(stub);
+    expect((await stub.view())!).toMatchObject({ status: 'failed', failure: 'timeout' });
+    const failed = JSON.parse(log.mock.calls.map(String).find((l) => l.includes('"job_failed"'))!);
+    log.mockRestore();
+    expect(failed).toMatchObject({ failure: 'timeout', tracks: 3, moved: 0, playlistsRefused: 1, playlistsWaiting: 1 });
+    await age(25, 0);
+    await runDurableObjectAlarm(stub);
+    expect((await stub.view())!.status).toBe('failed');
+  });
+
+  it('adds the newer columns to a job already under way', async () => {
+    await stub.start(payload(id));
+    await stub.pause();
+    await runInDurableObject(stub, (instance, state) => {
+      for (const c of ['create_after', 'create_limit', 'create_refused', 'first_refused_at', 'created_lists', 'units'])
+        state.storage.sql.exec(`ALTER TABLE job DROP COLUMN ${c}`);
+      state.storage.sql.exec('ALTER TABLE item DROP COLUMN blocked');
+      new (instance.constructor as new (s: DurableObjectState, e: unknown) => unknown)(state, env);
+      expect(state.storage.sql.exec('SELECT create_after, create_refused, units FROM job').one()).toMatchObject({
+        create_after: null,
+        create_refused: 0,
+      });
+      expect(state.storage.sql.exec('SELECT blocked FROM item').one()).toEqual({ blocked: 0 });
+    });
+  });
+
   it('pause stops work; resume continues; resolve writes; disconnect wipes and revokes the yt token', async () => {
     // No Spotify interceptor yet: the first native tick fails on the un-mocked fetch, re-arms +5 s, and the item is still `queued`.
     await stub.start(payload(id));

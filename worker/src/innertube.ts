@@ -27,7 +27,7 @@ export class ThrottleError extends Error {
   /** `retryAfterMs` is set when the provider told us how long to wait (Data API daily quota → next midnight Pacific). */
   constructor(
     public status: number,
-    detail = '',
+    public detail = '',
     public retryAfterMs?: number,
   ) {
     super(`youtube throttled (${status})${detail ? `: ${detail}` : ''}`);
@@ -185,13 +185,27 @@ export function parseArtist(r: J): SearchArtist | null {
   return { channelId, name: (r?.subtitle ? r?.title?.runs?.[0]?.text : runsOf(r.flexColumns?.[0])?.[0]?.text) ?? '' };
 }
 
+/** YouTube would not create a playlist: `daily` = our project's quota is spent (everyone waits for the reset), otherwise a 429,
+ *  which by every sign is YouTube's own limit on new playlists per account. Each refused try costs the full 50 units. */
+export class PlaylistLimitError extends ThrottleError {
+  constructor(
+    cause: ThrottleError,
+    public daily = cause.retryAfterMs !== undefined,
+  ) {
+    super(cause.status, cause.detail, cause.retryAfterMs);
+  }
+}
+
 export interface InnerTubeOptions {
+  /** Told the quota units of every Data API call, refused ones included: Google charges those too. */
+  onUnits?: (units: number) => void;
   timeoutMs?: number;
   retryDelayMs?: number;
 }
 export class InnerTube {
   private timeoutMs: number;
   private retryDelayMs: number;
+  private onUnits: (units: number) => void;
   /** `token` may be null for search-only use; every write and read-back needs it. A function is asked before each
    *  signed-in call, so a long step (a big read-back) refreshes the token instead of running past its expiry. */
   constructor(
@@ -200,6 +214,7 @@ export class InnerTube {
   ) {
     this.timeoutMs = opts.timeoutMs ?? 30_000;
     this.retryDelayMs = opts.retryDelayMs ?? 250;
+    this.onUnits = opts.onUnits ?? (() => {});
   }
 
   private async post(url: string, headers: Record<string, string>, body: object): Promise<J> {
@@ -316,6 +331,7 @@ export class InnerTube {
   /** YouTube Data API v3 (quota: list = 1 unit, insert = 50). */
   async data(method: 'GET' | 'POST', path: string, body?: object): Promise<J> {
     const token = await this.bearer();
+    this.onUnits(method === 'POST' ? 50 : 1);
     let r: Response;
     try {
       r = await fetch(`${DATA}${path}`, {
@@ -336,9 +352,13 @@ export class InnerTube {
       throw new ThrottleError(403, reason, msUntilQuotaReset()); // project-wide daily quota
     if (r.status === 403 && /rateLimit/i.test(reason)) throw new ThrottleError(403, reason);
     if (r.status === 403) throw new AuthError(reason);
-    if (r.status === 429 || r.status >= 500) throw new ThrottleError(r.status, reason);
+    if (r.status === 429 || r.status >= 500)
+      throw new ThrottleError(
+        r.status,
+        [reason, j?.error?.status, String(j?.error?.message ?? '').slice(0, 120)].filter(Boolean).join(' · '),
+      );
     // Measured: reading a playlist created a second earlier, or its second page, can 404 until Google's replicas catch up.
-    // ponytail: a playlist the user deleted mid-transfer also backs off until JOB_TIMEOUT_MS; fail the item if that shows up.
+    // ponytail: a playlist the user deleted mid-transfer also backs off until the job times out; fail the item if that shows up.
     if (r.status === 404 && reason === 'playlistNotFound') throw new ThrottleError(404, reason);
     throw new Error(
       `data api ${path.split('?')[0]}: ${r.status} ${reason || String(j?.error?.message ?? '').slice(0, 120)}`,
@@ -373,6 +393,8 @@ export class InnerTube {
     const j = await this.data('POST', 'playlists?part=snippet,status', {
       snippet: { title: title.slice(0, 150) || 'Untitled', description: description.slice(0, 1000) },
       status: { privacyStatus: privacy.toLowerCase() },
+    }).catch((e) => {
+      throw e instanceof ThrottleError && (e.status === 429 || e.retryAfterMs) ? new PlaylistLimitError(e) : e;
     });
     if (typeof j?.id !== 'string') throw new Error('playlists.insert returned no id');
     return j.id;

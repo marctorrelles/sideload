@@ -1,6 +1,6 @@
 import http from 'node:http'; import fs from 'node:fs';
 // web/scripts/mock-api.mjs: stand-in for the Worker on 8787 so every screen (connected, Select, running/done/failed transfer) can be checked without real accounts.
-// Job ids: any 26-char id starting with r = running, d = done, f = failed. Run: pnpm --filter web mock (with astro dev, instead of wrangler dev).
+// Job ids: any 26-char id starting with r = running, l = running but YouTube refuses new playlists, d = done, f = failed. Run: pnpm --filter web mock (with astro dev, instead of wrangler dev).
 const F = new URL('../../worker/test/fixtures/', import.meta.url).pathname;
 const pl = JSON.parse(fs.readFileSync(F + 'spotify-me-playlists.json', 'utf8')).items;
 const al = JSON.parse(fs.readFileSync(F + 'spotify-me-albums.json', 'utf8')).items;
@@ -43,7 +43,7 @@ const COVERS = 'sWcLccMuCA8 o6nYFg2fzkU iOEJHNZpeck 8PGppDW8kD0 zw-2CTx4YgY 604Z
 const covers = (running) => running ? COVERS.slice(0, 20 + Math.floor(Date.now() / 3000) % 26) : COVERS;
 const job = (id, status) => ({ recent: recent(status === 'running'), covers: covers(status === 'running'), id, status, failure: status === 'failed' ? 'auth_expired' : null,
   totals: { tracks: 5288, moved: status === 'running' ? 3304 : 5281, matched: status === 'running' ? 212 : 0, review: 7, skipped: 0, collapsed: 1, writeFailed: 1 }, items: items(status === 'running'), review, reviewTotal: 7,
-  startedAt: Date.now() - 372_000, finishedAt: status === 'running' ? null : Date.now() - 1000, ratePerMin: 44, etaSeconds: 130, throttledUntil: null, ytConnected: true, searches: 3100, cacheHits: 940 });
+  startedAt: Date.now() - 372_000, finishedAt: status === 'running' ? null : Date.now() - 1000, ratePerMin: 44, etaSeconds: 130, throttledUntil: null, playlistLimit: null, ytConnected: true, searches: 3100, cacheHits: 940 });
 // static files from web/dist with the Worker's html_handling: /connect → connect.html, /t/<id> → t/index.html
 const DIST = new URL('../dist/', import.meta.url).pathname;
 const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript', css: 'text/css', svg: 'image/svg+xml', png: 'image/png', woff2: 'font/woff2', txt: 'text/plain', xml: 'application/xml', json: 'application/json' };
@@ -58,7 +58,7 @@ http.createServer((req, res) => {
   if (p === '/api/session') return json({ spotify: { displayName: 'Marc', email: 'marc@example.com', clientId: 'x'.repeat(32), counts: { playlists: 70, liked: 3036 } }, destination: { provider: 'ytmusic', account: { title: 'Marc Torrelles', handle: '@marctorrelles' } } });
   if (p === '/api/library') return json(lib);
   if (p === '/api/stats') return json({ tracksMoved: 12480, jobs: 31, matchRate: 0.964, medianMinutes: 41 });
-  let m = p.match(/^\/api\/jobs\/([a-z0-9]{26})$/); if (m) return m[1][0] === 'r' ? json(job(m[1], 'running')) : m[1][0] === 'd' ? json(job(m[1], 'done')) : m[1][0] === 'f' ? json(job(m[1], 'failed')) : json({ error: 'not_found' }, 404);
+  let m = p.match(/^\/api\/jobs\/([a-z0-9]{26})$/); if (m) return m[1][0] === 'r' ? json(job(m[1], 'running')) : m[1][0] === 'l' ? json({ ...job(m[1], 'running'), throttledUntil: Date.now() + 2_400_000, playlistLimit: { until: Date.now() + 2_400_000, daily: false } }) : m[1][0] === 'd' ? json(job(m[1], 'done')) : m[1][0] === 'f' ? json(job(m[1], 'failed')) : json({ error: 'not_found' }, 404);
   if (/\/review$/.test(p)) return json([]);
   if (/\/search$/.test(p)) return json([{ videoId: 'abcdefghijk', title: 'Untitled (Selected Ambient Works)', artists: 'Aphex Twin', album: 'SAW 85-92', durationSec: 293 }]);
   if (req.method === 'GET' && !p.startsWith('/api') && !p.startsWith('/auth')) return serveStatic(p, res); // the built site, so this doubles as a QA server

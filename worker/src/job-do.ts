@@ -6,7 +6,7 @@ import type { Env } from './env';
 import { seal, open } from './crypto';
 import { Spotify, SpotifyError, toTrack, type Tokens } from './spotify';
 import { refreshGoogle, revokeGoogle, GoogleError } from './google';
-import { InnerTube, ThrottleError, AuthError, NoChannelError, NotFoundError } from './innertube';
+import { InnerTube, ThrottleError, PlaylistLimitError, AuthError, NoChannelError, NotFoundError } from './innertube';
 import { buildQuery, cacheKey, pickBest, similarity } from './match';
 import { toCsv } from './csv';
 import type {
@@ -50,6 +50,22 @@ const PLAYLIST_MAX = 5_000; // YouTube's cap: one more add answers FAILED_PRECON
 const MAX_VERIFY_PASSES = 3; // measured: one pass fixed all 346 silent no-op likes; three is generous
 const MAX_TRACKS = 25_000;
 const JOB_TIMEOUT_MS = 24 * 3600_000;
+const LIMITED_TIMEOUT_MS = 72 * 3600_000; // once YouTube has refused a playlist: its limit can outlast a day
+// Measured December 2026: retrying a refused playlist every 10 min cost 300 units an hour per job, and a few such jobs
+// spent the whole project's daily quota on refusals.
+const CREATE_RETRY_MS = 3600_000;
+/** When a job gives up. An abandoned pause ends then too, so tokens never outlive it. */
+const deadline = (j: JobRow) => j.created_at + (j.create_refused ? LIMITED_TIMEOUT_MS : JOB_TIMEOUT_MS);
+/** Columns added after launch: jobs already under way get them in the constructor. */
+const ADDED: [table: string, column: string, type: string][] = [
+  ['job', 'create_after', 'INTEGER'], // no new playlists before this time
+  ['job', 'create_limit', 'TEXT'], // why: 'account' or 'daily'
+  ['job', 'create_refused', 'INTEGER NOT NULL DEFAULT 0'],
+  ['job', 'first_refused_at', 'INTEGER'],
+  ['job', 'created_lists', 'INTEGER NOT NULL DEFAULT 0'],
+  ['job', 'units', 'INTEGER NOT NULL DEFAULT 0'], // Data API quota spent
+  ['item', 'blocked', 'INTEGER NOT NULL DEFAULT 0'], // needs a new playlist while YouTube refuses them
+];
 const REVIEW_GRACE_MS = 24 * 3600_000; // D9
 const RETENTION_MS = 7 * 24 * 3600_000;
 const CACHE_TTL_S = 60 * 60 * 24 * 180;
@@ -90,6 +106,12 @@ interface JobRow {
   throttled_until: number | null;
   searches: number;
   cache_hits: number;
+  create_after: number | null;
+  create_limit: 'account' | 'daily' | null;
+  create_refused: number;
+  first_refused_at: number | null;
+  created_lists: number;
+  units: number;
 }
 interface ItemRow {
   id: string;
@@ -148,12 +170,17 @@ export class JobDO extends DurableObject<Env> {
     super(ctx, env);
     for (const stmt of SCHEMA.split(';')) if (stmt.trim()) this.sql.exec(stmt);
     // jobs created before playlists could continue past PLAYLIST_MAX: everything moved so far went into the item's one playlist
-    if (!this.sql.exec("SELECT 1 FROM pragma_table_info('track') WHERE name = 'yt_pl'").toArray().length) {
+    if (!this.hasColumn('track', 'yt_pl')) {
       this.sql.exec('ALTER TABLE track ADD COLUMN yt_pl TEXT');
       this.sql.exec(
         "UPDATE track SET yt_pl = (SELECT yt_id FROM item WHERE item.id = track.item_id) WHERE status = 'moved'",
       );
     }
+    for (const [table, column, type] of ADDED)
+      if (!this.hasColumn(table, column)) this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+  }
+  private hasColumn(table: string, column: string): boolean {
+    return !!this.sql.exec('SELECT 1 FROM pragma_table_info(?) WHERE name = ?', table, column).toArray().length;
   }
   private job(): JobRow | null {
     try {
@@ -230,7 +257,7 @@ export class JobDO extends DurableObject<Env> {
   async pause(): Promise<void> {
     this.sql.exec("UPDATE job SET status = 'paused' WHERE status = 'running'");
     const j = this.job();
-    if (j?.status === 'paused') await this.ctx.storage.setAlarm(j.created_at + JOB_TIMEOUT_MS); // an abandoned pause still expires → tokens never outlive 24 h
+    if (j?.status === 'paused') await this.ctx.storage.setAlarm(deadline(j)); // an abandoned pause still expires
   }
   async resume(): Promise<void> {
     this.sql.exec("UPDATE job SET status = 'running', throttled_until = NULL WHERE status = 'paused'");
@@ -320,6 +347,10 @@ export class JobDO extends DurableObject<Env> {
       finishedAt: j.finished_at,
       ratePerMin,
       etaSeconds: ratePerMin && j.status === 'running' ? Math.round((remaining / ratePerMin) * 60) : null,
+      playlistLimit:
+        j.create_after && j.create_after > Date.now()
+          ? { until: j.create_after, daily: j.create_limit === 'daily' }
+          : null,
       throttledUntil: j.throttled_until && j.throttled_until > Date.now() ? j.throttled_until : null,
       recent: this.recent ?? (await this.ctx.storage.get<JobEvent[]>('recent')) ?? [],
       covers: (
@@ -491,9 +522,9 @@ export class JobDO extends DurableObject<Env> {
     if (!job) return;
     if (job.status === 'running') return this.tick(job);
     if (job.status === 'paused') {
-      // resume() re-arms the work loop; here we only enforce the 24 h expiry
-      if (Date.now() - job.created_at > JOB_TIMEOUT_MS) return this.fail('timeout');
-      return this.ctx.storage.setAlarm(job.created_at + JOB_TIMEOUT_MS);
+      // resume() re-arms the work loop; here we only enforce the expiry
+      if (Date.now() > deadline(job)) return this.fail('timeout');
+      return this.ctx.storage.setAlarm(deadline(job));
     }
     const finished = job.finished_at ?? Date.now();
     if (Date.now() < finished + REVIEW_GRACE_MS) return this.ctx.storage.setAlarm(finished + REVIEW_GRACE_MS);
@@ -504,13 +535,20 @@ export class JobDO extends DurableObject<Env> {
   private async tick(job: JobRow): Promise<void> {
     const now = Date.now();
     if (job.throttled_until && job.throttled_until > now) return this.ctx.storage.setAlarm(job.throttled_until);
-    if (now - job.created_at > JOB_TIMEOUT_MS) return this.fail('timeout');
-    const deadline = now + TICK_BUDGET_MS;
+    if (now > deadline(job)) return this.fail('timeout');
+    const tickEnd = now + TICK_BUDGET_MS;
     try {
       const [yt, sp] = await Promise.all([this.innertube(job), this.spotify(job)]);
-      while (Date.now() < deadline) {
+      while (Date.now() < tickEnd) {
         if (this.job()?.status !== 'running') return; // paused mid-tick
-        if (await this.step(sp, yt)) return this.finish();
+        const next = await this.step(sp, yt);
+        if (next === 'done') return this.finish();
+        if (next === 'waiting') {
+          const until = this.job()!.create_after!;
+          this.sql.exec('UPDATE job SET attempt = 0, throttled_until = ?', until);
+          if (this.job()?.status !== 'running') return;
+          return this.ctx.storage.setAlarm(until);
+        }
       }
       this.sql.exec('UPDATE job SET attempt = 0, throttled_until = NULL');
       await this.ctx.storage.setAlarm(Date.now());
@@ -518,33 +556,41 @@ export class JobDO extends DurableObject<Env> {
       await this.handleError(e, job);
     }
   }
-  /** One unit of work on the first unfinished item. True when everything is done. */
-  private async step(sp: Spotify, yt: InnerTube): Promise<boolean> {
+  /** One unit of work on the first unfinished item. While YouTube refuses new playlists, the items that need one are passed
+   *  over and the rest goes on; 'waiting' means only those are left. */
+  private async step(sp: Spotify, yt: InnerTube): Promise<'more' | 'waiting' | 'done'> {
+    const limited = (this.job()?.create_after ?? 0) > Date.now();
     const item = this.sql
-      .exec("SELECT * FROM item WHERE status NOT IN ('done','failed') ORDER BY ord LIMIT 1")
+      .exec(
+        `SELECT * FROM item WHERE status NOT IN ('done','failed') ${limited ? 'AND blocked = 0' : ''} ORDER BY ord LIMIT 1`,
+      )
       .toArray()[0] as ItemRow | undefined;
-    if (!item) return true;
+    if (!item)
+      return limited &&
+        this.sql.exec("SELECT 1 FROM item WHERE status NOT IN ('done','failed') LIMIT 1").toArray().length
+        ? 'waiting'
+        : 'done';
     if (item.kind === 'album' || item.kind === 'artist') {
       await this.moveEntity(item, yt);
-      return false;
+      return 'more';
     }
     if (!item.fetched) {
       await this.fetchPage(item, sp);
-      return false;
+      return 'more';
     }
     const pending = this.sql
       .exec("SELECT * FROM track WHERE item_id = ? AND status = 'pending' ORDER BY pos LIMIT ?", item.id, CONCURRENCY)
       .toArray() as unknown as TrackRow[];
     if (pending.length) {
       await this.matchBatch(pending, yt);
-      return false;
+      return 'more';
     }
     if (item.status === 'verifying') {
       await (this.hasRedo(item) ? this.redrive(item, yt) : this.verifyItem(item, yt));
-      return false;
+      return 'more';
     }
     await this.writeBatch(item, yt);
-    return false;
+    return 'more';
   }
   private hasRedo(item: ItemRow): boolean {
     return (
@@ -733,12 +779,23 @@ export class JobDO extends DurableObject<Env> {
           .exec('SELECT COUNT(DISTINCT yt_pl) AS n FROM track WHERE item_id = ? AND yt_pl IS NOT NULL', item.id)
           .one() as { n: number }
       ).n;
+      if ((this.job()?.create_after ?? 0) > Date.now())
+        return void this.sql.exec('UPDATE item SET blocked = 1 WHERE id = ?', item.id);
       const name = item.kind === 'liked' ? 'Liked Songs' : item.name;
       const title = item.yt_id ? `${name} (${parts + 1})` : name;
       const description =
         item.kind === 'liked' ? 'Your Spotify liked songs, moved with Sideload.' : (item.description ?? '');
-      const ytId = await yt.createPlaylist(title, description, item.is_public ? 'PUBLIC' : 'PRIVATE');
-      this.sql.exec("UPDATE item SET yt_id = ?, status = 'writing' WHERE id = ?", ytId, item.id);
+      let ytId: string;
+      try {
+        ytId = await yt.createPlaylist(title, description, item.is_public ? 'PUBLIC' : 'PRIVATE');
+      } catch (e) {
+        if (e instanceof PlaylistLimitError) return this.playlistRefused(item, e);
+        throw e;
+      }
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec("UPDATE item SET yt_id = ?, status = 'writing', blocked = 0 WHERE id = ?", ytId, item.id);
+        this.sql.exec('UPDATE job SET created_lists = created_lists + 1, create_after = NULL, create_limit = NULL');
+      });
       await this.note(
         'create',
         `Created "${title}"`,
@@ -784,6 +841,54 @@ export class JobDO extends DurableObject<Env> {
       }
     }
     this.sql.exec("UPDATE item SET status = 'verifying' WHERE id = ?", item.id); // nothing left to write → read back before calling it done (D15)
+  }
+  /** YouTube refused a new playlist: remember until when to leave it alone, and record enough to learn how its limit behaves. */
+  private async playlistRefused(item: ItemRow, e: PlaylistLimitError): Promise<void> {
+    const now = Date.now();
+    const wait = e.retryAfterMs ?? CREATE_RETRY_MS;
+    const limit = e.daily ? 'daily' : 'account';
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec('UPDATE item SET blocked = 1 WHERE id = ?', item.id);
+      this.sql.exec(
+        'UPDATE job SET create_after = ?, create_limit = ?, create_refused = create_refused + 1, first_refused_at = COALESCE(first_refused_at, ?)',
+        now + wait,
+        limit,
+        now,
+      );
+    });
+    const info = {
+      job: this.job()!.id.slice(0, 6),
+      limit,
+      httpStatus: e.status,
+      detail: e.detail,
+      waitMinutes: Math.round(wait / 60_000),
+      ...this.playlistStats(),
+    };
+    console.log(JSON.stringify({ evt: 'playlist_refused', ...info }));
+    track('playlist_refused', this.job()?.tid ?? undefined, info);
+    await this.note(
+      'throttle',
+      e.daily ? "Today's YouTube allowance is used up" : 'YouTube is limiting new playlists on your account',
+      e.daily ? 'new playlists continue after midnight Pacific time' : 'trying again in about an hour',
+    );
+  }
+  /** How the job stands with YouTube's playlist limits; part of every playlist_refused, job_done and job_failed. */
+  private playlistStats() {
+    const j = this.job()!;
+    return {
+      playlistsCreated: j.created_lists,
+      playlistsRefused: j.create_refused,
+      playlistsWaiting: (
+        this.sql
+          .exec(
+            "SELECT COUNT(*) AS n FROM item WHERE kind IN ('liked','playlist') AND status NOT IN ('done','failed') AND (yt_id IS NULL OR blocked = 1)",
+          )
+          .one() as { n: number }
+      ).n,
+      quotaUnits: j.units,
+      minutesSinceStart: Math.round((Date.now() - j.started_at) / 60_000),
+      minutesSinceRefusal: j.first_refused_at ? Math.round((Date.now() - j.first_refused_at) / 60_000) : null,
+    };
   }
   /**
    * D15. Measured: 346 of 2,585 like calls returned success and silently did nothing. Never trust a 200: read back, mark the diff
@@ -967,23 +1072,26 @@ export class JobDO extends DurableObject<Env> {
     const summary = {
       job: v.id.slice(0, 6),
       ...v.totals,
-      verifyPasses: passes,
+      verifyRounds: passes, // crashyard scrubs any property with "pass" in its name
       likesGone: (this.sql.exec('SELECT COUNT(*) AS n FROM track WHERE liked = 2').one() as { n: number }).n,
       searches: v.searches,
       cacheHits: v.cacheHits,
       seconds: Math.round((Date.now() - v.startedAt) / 1000),
+      ...this.playlistStats(),
     };
     console.log(JSON.stringify({ evt: 'job_done', ...summary }));
     track('job_done', this.job()?.tid ?? undefined, summary);
   }
   private async fail(failure: JobFailure): Promise<void> {
+    const v = await this.view();
+    const summary = { job: v?.id.slice(0, 6), failure, ...v?.totals, ...this.playlistStats() };
     this.sql.exec(
       "UPDATE job SET status = 'failed', failure = ?, finished_at = ?, spotify_tokens = NULL, yt_tokens = NULL",
       failure,
       Date.now(),
     );
-    console.log(JSON.stringify({ evt: 'job_failed', failure }));
-    track('job_failed', this.job()?.tid ?? undefined, { failure });
+    console.log(JSON.stringify({ evt: 'job_failed', ...summary }));
+    track('job_failed', this.job()?.tid ?? undefined, summary);
     await this.ctx.storage.setAlarm(Date.now() + RETENTION_MS);
   }
   private async handleError(e: unknown, job: JobRow): Promise<void> {
@@ -997,6 +1105,8 @@ export class JobDO extends DurableObject<Env> {
       console.log(
         JSON.stringify({ evt: 'throttle', job: job.id.slice(0, 6), attempt, wait, err: String(e).slice(0, 200) }),
       );
+      if (e instanceof ThrottleError && e.retryAfterMs)
+        track('quota_exhausted', job.tid ?? undefined, { job: job.id.slice(0, 6), ...this.playlistStats() });
       await this.note('throttle', 'YouTube asked us to slow down', `retrying in ${Math.round(wait / 1000)} s`);
       return this.ctx.storage.setAlarm(Date.now() + wait);
     }
@@ -1029,14 +1139,15 @@ export class JobDO extends DurableObject<Env> {
     if (!g) throw new AuthError();
     // Checked before every signed-in call, not once per tick: a step can outlast the token (a liked list read back page by page).
     // ponytail: two parallel calls may both refresh; harmless, as Google does not rotate refresh tokens.
-    return new InnerTube(async () => {
+    const token = async () => {
       if (g.expiresAt - Date.now() < 180_000) {
         Object.assign(g, await refreshGoogle(this.env.GOOGLE_CLIENT_ID, this.env.GOOGLE_CLIENT_SECRET, g.refresh));
         const sealed = await seal(this.env.TOKEN_SECRET, g);
         this.sql.exec('UPDATE job SET yt_tokens = ? WHERE yt_tokens IS NOT NULL', sealed); // never revive a disconnect made mid-tick
       }
       return g.access;
-    });
+    };
+    return new InnerTube(token, { onUnits: (n) => this.sql.exec('UPDATE job SET units = units + ?', n) });
   }
   private async spotify(job: JobRow): Promise<Spotify> {
     const t = await open<Tokens>(this.env.TOKEN_SECRET, job.spotify_tokens ?? '');

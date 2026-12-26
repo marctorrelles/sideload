@@ -278,6 +278,7 @@ describe('client', () => {
     const e = await new InnerTube('T').createPlaylist('x', '', 'PRIVATE').catch((e) => e);
     expect(e).toBeInstanceOf(ThrottleError);
     expect((e as ThrottleError).retryAfterMs).toBeGreaterThan(60_000);
+    expect(e).toMatchObject({ daily: true });
     data()
       .intercept({ path: (p) => p.startsWith('/youtube/v3/playlistItems') })
       .reply(401, { error: { code: 401 } });

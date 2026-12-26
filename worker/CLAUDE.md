@@ -1,6 +1,6 @@
 # worker/
 
-Cloudflare Worker: Hono routes + OAuth + provider clients + the job engine. Tests run inside workerd via `@cloudflare/vitest-pool-workers`.
+Cloudflare Worker: Hono routes + OAuth + provider clients + the job engine. Tests run inside workerd via `@cloudflare/vitest-plugin`.
 
 ## Module map (`src/`)
 
@@ -49,7 +49,7 @@ Logs are single-line JSON with `evt`: `throttle`, `verify`, `job_done`, `job_fai
 ## Testing
 
 - `pnpm --filter worker test` runs Vitest 4 inside workerd (`vitest.config.ts` → `cloudflareTest({ wrangler: { configPath: '../wrangler.jsonc' }, miniflare: { bindings, kvNamespaces } })`). `test/env.d.ts` merges `Env` into `Cloudflare.Env` so `env.JOB` etc. type-check.
-- Outbound HTTP is mocked by `test/fetch-mock.ts`, a small undici-style shim over `globalThis.fetch` (`fetchMock.get(origin).intercept({ path, method, headers, body }).reply(status, data | fn, { headers }).times(n).delay(ms)`). `@cloudflare/vitest-pool-workers` 0.22 no longer exports `fetchMock`. Call `fetchMock.activate(); fetchMock.disableNetConnect()` in `beforeAll`; add `afterEach(() => fetchMock.assertNoPendingInterceptors())` to catch leftovers. `path` is pathname + query.
+- Outbound HTTP is mocked by `test/fetch-mock.ts`, a small undici-style shim over `globalThis.fetch` (`fetchMock.get(origin).intercept({ path, method, headers, body }).reply(status, data | fn, { headers }).times(n).delay(ms)`). `@cloudflare/vitest-plugin` (`vitest-pool-workers` until its rename) does not export a `fetchMock`. Call `fetchMock.activate(); fetchMock.disableNetConnect()` in `beforeAll`; add `afterEach(() => fetchMock.assertNoPendingInterceptors())` to catch leftovers. `path` is pathname + query.
 - KV/DO storage is **not** isolated between tests in this pool version: call `await reset()` (from `cloudflare:test`) in `beforeEach` of any test that touches `MATCH_CACHE` (JobDO tests do).
 - workerd fires due alarms natively: after `start()`/`resume()` the DO is already ticking. Poll with `vi.waitFor` (`settle()` helper) and use `runDurableObjectAlarm` only to fast-forward an alarm scheduled in the future while nothing is in flight (backoff, expiry). Calling it while a tick runs returns `false`.
 - Every test that moves ≥ 1 track needs a read-back (`READBACK`) interceptor, or the verify pass hangs on an un-mocked fetch and the job backs off.

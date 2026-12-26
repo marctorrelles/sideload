@@ -888,7 +888,17 @@ export class JobDO extends DurableObject<Env> {
       'liked = 2, redo = 0',
       gone.map((s) => s.id),
     );
-    for (const s of gone) console.log(JSON.stringify({ evt: 'like_not_found', video: s.video_id }));
+    for (const s of gone) {
+      console.log(JSON.stringify({ evt: 'like_not_found', video: s.video_id }));
+      const t = this.sql.exec('SELECT name, artists FROM track WHERE id = ?', s.id).one() as {
+        name: string;
+        artists: string;
+      };
+      const artists = JSON.parse(t.artists) as string[];
+      const key = 'm1:' + cacheKey({ name: t.name, artists });
+      if ((await this.env.MATCH_CACHE.get(key)) === s.video_id) await this.env.MATCH_CACHE.delete(key); // the next transfer searches again
+      await this.note('review', `${artists[0] ?? ''} · ${t.name}`, 'not liked, YouTube no longer has it');
+    }
   }
   /** Durable Object SQLite binds at most 100 variables per statement, so a long id list goes in chunks. No await in between,
    *  so the chunks still commit together. */
@@ -950,6 +960,7 @@ export class JobDO extends DurableObject<Env> {
       job: v.id.slice(0, 6),
       ...v.totals,
       verifyPasses: passes,
+      likesGone: (this.sql.exec('SELECT COUNT(*) AS n FROM track WHERE liked = 2').one() as { n: number }).n,
       searches: v.searches,
       cacheHits: v.cacheHits,
       seconds: Math.round((Date.now() - v.startedAt) / 1000),

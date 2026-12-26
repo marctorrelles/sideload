@@ -229,7 +229,8 @@ app.get('/api/library', rateLimit('RL_READ'), async (c) => {
   const playlists: Library['playlists'] = [];
   for (let url: string | null = '/me/playlists?limit=50'; url;) {
     const p = await sp.playlists(url);
-    for (const x of p.items)
+    for (const x of p.items) {
+      if (!x) continue; // like saved albums, a list can hold null entries
       playlists.push({
         id: x.id,
         name: x.name,
@@ -242,6 +243,7 @@ app.get('/api/library', rateLimit('RL_READ'), async (c) => {
         trackCount: x.items?.total ?? x.tracks?.total ?? null,
         image: x.images?.[0]?.url ?? null,
       });
+    }
     url = p.next;
   }
   const albums: Library['albums'] = [];
@@ -263,7 +265,7 @@ app.get('/api/library', rateLimit('RL_READ'), async (c) => {
   const artists: Library['artists'] = [];
   for (let after: string | undefined; ;) {
     const p = await sp.followedArtists(after);
-    for (const a of p.artists.items) artists.push({ id: a.id, name: a.name, image: a.images?.[0]?.url ?? null });
+    for (const a of p.artists.items) if (a) artists.push({ id: a.id, name: a.name, image: a.images?.[0]?.url ?? null });
     if (!p.artists.cursors.after || !p.artists.items.length) break;
     after = p.artists.cursors.after;
   }

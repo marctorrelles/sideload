@@ -97,9 +97,9 @@ export interface RawEntry {
   track?: RawItem | null;
 }
 
-export function toTrack(e: RawEntry): SpotifyTrack | null {
-  const it = e.item ?? e.track;
-  if (!it || !it.name) return null; // deleted / region-blocked entries come back as null
+export function toTrack(e: RawEntry | null): SpotifyTrack | null {
+  const it = e?.item ?? e?.track;
+  if (!e || !it || !it.name) return null; // deleted / region-blocked entries come back as null
   return {
     id: it.id,
     name: it.name,
@@ -158,13 +158,15 @@ export class Spotify {
     return this.get<{ id: string; email?: string; display_name: string | null }>('/me');
   }
   playlists(url = '/me/playlists?limit=50') {
-    return this.get<Page<RawPlaylist>>(url);
+    return this.get<Page<RawPlaylist | null>>(url);
   }
   playlistItems(id: string, offset: number) {
-    return this.get<Page<RawEntry>>(`/playlists/${id}/items?limit=50&offset=${offset}&additional_types=track,episode`);
+    return this.get<Page<RawEntry | null>>(
+      `/playlists/${id}/items?limit=50&offset=${offset}&additional_types=track,episode`,
+    );
   }
   savedTracks(offset: number) {
-    return this.get<Page<RawEntry>>(`/me/tracks?limit=50&offset=${offset}`);
+    return this.get<Page<RawEntry | null>>(`/me/tracks?limit=50&offset=${offset}`);
   }
   savedAlbums(url = '/me/albums?limit=50') {
     return this.get<
@@ -182,7 +184,7 @@ export class Spotify {
   followedArtists(after?: string) {
     return this.get<{
       artists: {
-        items: { id: string; name: string; images: { url: string }[] }[];
+        items: ({ id: string; name: string; images: { url: string }[] } | null)[];
         cursors: { after: string | null };
         total: number;
       };

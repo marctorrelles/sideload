@@ -13,6 +13,7 @@ afterEach(() => fetchMock.assertNoPendingInterceptors());
 const tokens = { access: 'A', refresh: 'R', expiresAt: Date.now() + 3600_000, clientId: 'c'.repeat(32) };
 
 describe('spotify', () => {
+  it('skips a null entry in a track list', () => expect(toTrack(null)).toBeNull());
   it('builds a PKCE authorize url', () => {
     const u = new URL(
       authorizeUrl({

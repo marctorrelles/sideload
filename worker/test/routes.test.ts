@@ -88,6 +88,20 @@ describe('routes', () => {
     });
     expect(lib.status).toBe(403);
     expect(await lib.json()).toMatchObject({ error: 'spotify_premium_required' });
+    // a saved album Spotify no longer has comes back as null: the rest of the library still loads
+    const album = { id: 'al1', name: 'SAW', artists: [{ name: 'Aphex Twin' }], total_tracks: 13, images: [] };
+    api.intercept({ path: '/v1/me/playlists?limit=50' }).reply(200, { total: 0, items: [], next: null });
+    api
+      .intercept({ path: '/v1/me/albums?limit=50' })
+      .reply(200, { total: 3, items: [null, { album: null }, { album }], next: null });
+    api
+      .intercept({ path: '/v1/me/following?type=artist&limit=50' })
+      .reply(200, { artists: { items: [], cursors: { after: null }, total: 0 } });
+    const ok = await SELF.fetch('http://127.0.0.1/api/library', {
+      headers: { cookie: cookies.match(/sl_s=[^;]+/)![0] },
+    });
+    expect(ok.status).toBe(200);
+    expect(((await ok.json()) as Library).albums.map((a) => a.name)).toEqual(['SAW']);
   });
   it('device flow: poll stores the token and the channel behind it', async () => {
     const g = fetchMock.get('https://oauth2.googleapis.com');

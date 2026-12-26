@@ -175,8 +175,8 @@ export class Spotify {
           artists: { name: string }[];
           total_tracks: number;
           images: { url: string }[];
-        };
-      }>
+        } | null;
+      } | null>
     >(url);
   }
   followedArtists(after?: string) {

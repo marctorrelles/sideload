@@ -247,7 +247,9 @@ app.get('/api/library', rateLimit('RL_READ'), async (c) => {
   const albums: Library['albums'] = [];
   for (let url: string | null = '/me/albums?limit=50'; url;) {
     const p = await sp.savedAlbums(url);
-    for (const { album } of p.items)
+    for (const entry of p.items) {
+      const album = entry?.album;
+      if (!album) continue; // Spotify returns null for a saved album it no longer has
       albums.push({
         id: album.id,
         name: album.name,
@@ -255,6 +257,7 @@ app.get('/api/library', rateLimit('RL_READ'), async (c) => {
         trackCount: album.total_tracks,
         image: album.images?.[0]?.url ?? null,
       });
+    }
     url = p.next;
   }
   const artists: Library['artists'] = [];

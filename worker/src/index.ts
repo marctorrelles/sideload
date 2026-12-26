@@ -346,7 +346,12 @@ app.post('/api/jobs/:id/review/:trackId', rateLimit('RL_READ'), async (c) => {
   const trackId = Number(c.req.param('trackId'));
   if (!Number.isInteger(trackId) || trackId < 1) throw new HttpError(400, 'bad_track');
   const r = await jobStub(c, c.req.param('id')).resolve(trackId, body);
-  if (!r.ok) throw new HttpError(r.error === 'disconnected' ? 409 : 400, r.error);
+  if (!r.ok)
+    throw new HttpError(
+      r.error === 'disconnected' ? 409 : 400,
+      r.error,
+      r.error === 'video_gone' ? 'YouTube no longer has this song. Pick another one.' : undefined,
+    );
   return c.json({ ok: true });
 });
 app.get(

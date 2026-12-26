@@ -25,9 +25,12 @@ describe('validateSelection', () => {
     expect(status({ liked: true })).toBe(200);
     expect(status({ playlists: Array.from({ length: 180 }, (_, i) => pl({ id: sid(i) })) })).toBe(200); // the Data API quota ceiling
     expect(status({ playlists: Array.from({ length: 181 }, (_, i) => pl({ id: sid(i) })) })).toBe(413);
-    expect(status({ albums: Array.from({ length: 2001 }, (_, i) => ({ id: sid(i), name: 'a', artist: 'b' })) })).toBe(
-      413,
-    );
+    const many = (n: number) => Array.from({ length: n }, (_, i) => ({ id: sid(i), name: 'a' }));
+    expect(status({ albums: many(2000), artists: many(2000) })).toBe(200);
+    // the picker shows the message as it is, so it says what to do
+    expect(() => validateSelection({ albums: many(2700) })).toThrow(/^2,700 saved albums selected.*up to 2,000/);
+    expect(() => validateSelection({ artists: many(2001) })).toThrow(/^2,001 followed artists selected/);
+    expect(status({ albums: many(2001) })).toBe(413);
     expect(status({ playlists: [pl({ trackCount: -1 })] })).toBe(400);
     expect(status({ playlists: [pl({ name: 'x'.repeat(201) })] })).toBe(400);
     expect(status({ playlists: [pl({ id: 'short' })] })).toBe(400);

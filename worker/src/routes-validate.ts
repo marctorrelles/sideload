@@ -20,7 +20,16 @@ export function validateSelection(b: unknown): Selection {
       'too_many_items',
       'More than 180 playlists in one transfer. YouTube only allows about 200 new playlists a day, so split it in two.',
     );
-  if (albums.length > 2000 || artists.length > 2000) throw new HttpError(413, 'too_many_items');
+  for (const [n, what] of [
+    [albums.length, 'saved albums'],
+    [artists.length, 'followed artists'],
+  ] as const)
+    if (n > 2000)
+      throw new HttpError(
+        413,
+        'too_many_items',
+        `${n.toLocaleString('en')} ${what} selected, and one transfer takes up to 2,000. Unselect some and move them in a second transfer.`,
+      );
   for (const p of playlists)
     if (
       !SPOTIFY_ID.test(p?.id) ||

@@ -418,7 +418,10 @@ export class JobDO extends DurableObject<Env> {
   async resolve(
     trackId: number,
     a: ReviewAction,
-  ): Promise<{ ok: true } | { ok: false; error: 'not_reviewable' | 'disconnected' | 'bad_video' | 'no_suggestion' }> {
+  ): Promise<
+    | { ok: true }
+    | { ok: false; error: 'not_reviewable' | 'disconnected' | 'bad_video' | 'no_suggestion' | 'video_gone' }
+  > {
     const t = this.sql.exec('SELECT * FROM track WHERE id = ?', trackId).toArray()[0] as TrackRow | undefined;
     if (!t || t.status !== 'review' || t.reason === 'local_file') return { ok: false, error: 'not_reviewable' };
     if (a.action === 'skip') {
@@ -438,8 +441,9 @@ export class JobDO extends DurableObject<Env> {
     if (!job.yt_tokens) return { ok: false, error: 'disconnected' };
     if (item.status === 'done' || item.status === 'writing') {
       const yt = await this.innertube(job);
-      if (item.kind === 'liked') await yt.like(videoId);
-      else await yt.addPlaylistItems(item.yt_id!, [videoId]);
+      if (item.kind === 'liked') {
+        if (!(await unlessGone(yt.like(videoId)))) return { ok: false, error: 'video_gone' };
+      } else await yt.addPlaylistItems(item.yt_id!, [videoId]);
       this.sql.exec(
         "UPDATE track SET status = 'moved', video_id = ?, resolution = ?, yt_pl = ? WHERE id = ?",
         videoId,
@@ -908,7 +912,7 @@ export class JobDO extends DurableObject<Env> {
     if (item.kind === 'artist') {
       const best = (await yt.searchArtists(item.name)).find((h) => similarity(h.name, item.name) >= 0.8);
       if (!best) return fail();
-      await yt.subscribe(best.channelId);
+      if (!(await unlessGone(yt.subscribe(best.channelId)))) return fail();
       this.sql.exec("UPDATE item SET status = 'done', yt_id = ? WHERE id = ?", best.channelId, item.id);
       await this.note('entity', `Followed ${item.name}`);
     } else {
@@ -917,7 +921,13 @@ export class JobDO extends DurableObject<Env> {
           similarity(h.title, item.name) >= 0.7 &&
           (!item.artist || similarity(h.artists.join(' '), item.artist) >= 0.5),
       );
-      const pl = best ? (best.playlistId ?? (await yt.albumPlaylistId(best.browseId))) : null;
+      const pl = best
+        ? (best.playlistId ??
+          (await yt.albumPlaylistId(best.browseId).catch((e) => {
+            if (e instanceof NotFoundError) return null;
+            throw e;
+          })))
+        : null;
       if (!pl || !(await unlessGone(yt.likePlaylist(pl)))) return fail();
       this.sql.exec("UPDATE item SET status = 'done', yt_id = ? WHERE id = ?", pl, item.id);
       await this.note('entity', `Saved "${item.name}"`, item.artist);

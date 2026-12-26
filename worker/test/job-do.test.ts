@@ -3,6 +3,9 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vite
 import { env, reset, runInDurableObject, runDurableObjectAlarm } from 'cloudflare:test';
 import { fetchMock } from './fetch-mock';
 import songs from './fixtures/innertube-search-songs.json';
+import albums from './fixtures/innertube-search-albums.json';
+import artists from './fixtures/innertube-search-artists.json';
+import { InnerTube } from '../src/innertube';
 import type { JobDO } from '../src/job-do';
 import { demoTokens } from '../src/spotify-demo';
 import type { JobView } from '@shared/types';
@@ -542,6 +545,58 @@ describe('JobDO', () => {
     const v = (await stub.view())!;
     expect(v.status).toBe('done');
     expect(v.totals).toMatchObject({ tracks: 3, moved: 3, review: 0 }); // all three are in the mirror playlist
+  });
+
+  it('fails just the artist or album YouTube no longer has, and says so for a review choice', async () => {
+    const gone = { error: { code: 404, status: 'NOT_FOUND', message: 'Requested entity was not found.' } };
+    const post = (path: string) => ({
+      path: (p: string) => p.startsWith(`/youtubei/v1/${path}`),
+      method: 'POST' as const,
+    });
+    const noPlaylistId = JSON.parse(JSON.stringify(albums, (k, v) => (k === 'playlistId' ? undefined : v)));
+    music().intercept(SEARCH).reply(200, albums);
+    const album = (await new InnerTube(null).searchAlbums('x'))[0]!;
+    const pick = { name: album.title, artist: 'Aphex Twin' };
+    music().intercept(SEARCH).reply(200, albums);
+    tv().intercept(post('like/like')).reply(404, gone); // the album's playlist is gone
+    music().intercept(SEARCH).reply(200, noPlaylistId);
+    music().intercept(post('browse')).reply(404, gone); // and so is the page that would name it
+    music().intercept(SEARCH).reply(200, artists);
+    tv().intercept(post('subscription/subscribe')).reply(404, gone);
+    const p = payload(id);
+    await stub.start({
+      ...p,
+      selection: {
+        ...p.selection,
+        playlists: [],
+        albums: [
+          { id: 'A1', ...pick },
+          { id: 'A2', ...pick },
+        ],
+        artists: [{ id: 'R1', name: 'Aphex Twin' }],
+      },
+    });
+    await settle(stub);
+    const v = (await stub.view())!;
+    expect(v.status).toBe('done');
+    expect(v.items.map((i) => i.status)).toEqual(['failed', 'failed', 'failed']);
+
+    await runInDurableObject(stub, (_, state) => {
+      const sql = state.storage.sql;
+      sql.exec(
+        "INSERT INTO item (id, ord, kind, name, status, yt_id) VALUES ('liked', 9, 'liked', 'Liked', 'done', 'PL1')",
+      );
+      sql.exec(
+        `INSERT INTO track (item_id, pos, name, artists, status, reason) VALUES ('liked', 0, 'One', '["x"]', 'review', 'no_match')`,
+      );
+    });
+    const song = (await stub.view())!.review.find((r) => r.title === 'One')!;
+    tv().intercept(post('like/like')).reply(404, gone);
+    expect(await stub.resolve(song.id, { action: 'manual', videoId: 'bbbbbbbbbbb' })).toEqual({
+      ok: false,
+      error: 'video_gone',
+    });
+    expect((await stub.view())!.review.some((r) => r.id === song.id)).toBe(true); // still there to choose another
   });
 
   it('reads the built-in demo library when the job carries demo tokens', async () => {

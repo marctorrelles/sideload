@@ -21,4 +21,4 @@ What the Worker guarantees and how to see it. Rerun after any change to auth, co
 - **Robots**: `curl -sI https://sideload.marctorrelles.com/t/01arz3ndektsv4rrffq69g5fav` → `x-robots-tag: noindex`; `/robots.txt` disallows `/t/`, `/connect`, `/select`, `/api/` and `/auth/` (Cloudflare prepends its managed AI-crawler block).
 - **Retention**: a finished job drops `spotify_tokens` at once, `yt_tokens` 24 hours later and the whole record after 7 days; a failed job drops both at once. The end-to-end JobDO test fast-forwards both alarms and asserts each step.
 - **Logs** are structured JSON with an `evt`, job ids cut to 6 characters and error strings capped; `grep -n 'console\.' worker/src/*.ts` shows nothing else.
-- **Dependencies**: `pnpm audit --prod` is clean, versions are pinned by the lockfile, Dependabot alerts are on for the repository.
+- **Dependencies**: `pnpm --filter worker audit --prod` is clean (the site's own list can name tools that only run at build time), versions are pinned by the lockfile, Dependabot alerts are on for the repository.

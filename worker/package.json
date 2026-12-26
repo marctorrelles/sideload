@@ -8,12 +8,12 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@sentry/cloudflare": "^10.73.0",
-    "hono": "^4.13.5"
+    "@sentry/cloudflare": "^10.78.2",
+    "hono": "^4.13.28"
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "^0.22.0",
-    "@cloudflare/workers-types": "^5.20260902.1",
-    "vitest": "^4.1.11"
+    "@cloudflare/vitest-plugin": "^1.13.2",
+    "@cloudflare/workers-types": "^5.20261223.1",
+    "vitest": "^4.1.12"
   }
 }

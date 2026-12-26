@@ -20,12 +20,12 @@
     "format:check": "prettier --check \"**/*.{ts,tsx,astro}\""
   },
   "devDependencies": {
-    "concurrently": "^9.1.0",
-    "prettier": "^3.9.6",
+    "concurrently": "^9.2.5",
+    "prettier": "^3.10.3",
     "prettier-plugin-astro": "^0.14.1",
-    "tsx": "^4.19.0",
-    "typescript": "^5.6.0",
-    "wrangler": "^4.128.0"
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.177.0"
   },
   "packageManager": "pnpm@11.5.1"
 }

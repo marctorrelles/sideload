@@ -517,6 +517,7 @@ describe('JobDO', () => {
       body: (b: string) => JSON.parse(b).target.videoId === id,
     });
     const gone = { error: { code: 404, status: 'NOT_FOUND', message: 'Requested entity was not found.' } };
+    const log = vi.spyOn(console, 'log');
     const [ok, dead, later] = ['aaaaaaaaaaa', 'bbbbbbbbbbb', 'ccccccccccc'];
     sp()
       .intercept({ path: (p) => p.startsWith('/v1/me/tracks') })
@@ -545,6 +546,16 @@ describe('JobDO', () => {
     const v = (await stub.view())!;
     expect(v.status).toBe('done');
     expect(v.totals).toMatchObject({ tracks: 3, moved: 3, review: 0 }); // all three are in the mirror playlist
+    expect(v.recent.filter((e) => e.sub?.startsWith('not liked')).map((e) => e.text)).toEqual([
+      'Aphex Twin · Two',
+      'Aphex Twin · Three',
+    ]);
+    // the dead matches leave the shared cache, the good one stays
+    const cached = await Promise.all(['one', 'two', 'three'].map((k) => env.MATCH_CACHE.get(`m1:aphex twin|${k}`)));
+    expect(cached).toEqual([ok, null, null]);
+    const done = log.mock.calls.map(String).find((l) => l.includes('"job_done"'))!;
+    log.mockRestore();
+    expect(JSON.parse(done)).toMatchObject({ likesGone: 2 });
   });
 
   it('fails just the artist or album YouTube no longer has, and says so for a review choice', async () => {

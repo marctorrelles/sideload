@@ -35,6 +35,8 @@ export class ThrottleError extends Error {
 }
 /** The Google account has no YouTube channel (Data API 401 youtubeSignupRequired): a fix on the user's side, not a sign-in. */
 export class NoChannelError extends Error {}
+/** The song, album or channel is gone from YouTube (InnerTube 404 NOT_FOUND): retrying the same id never works. */
+export class NotFoundError extends Error {}
 export class AuthError extends Error {
   constructor(detail = '') {
     super(`youtube auth rejected${detail ? `: ${detail}` : ''}`);
@@ -224,7 +226,7 @@ export class InnerTube {
       throw new ThrottleError(0, 'non-JSON 200');
     } // measured: throttled responses can be HTML with status 200
     if (j?.error)
-      throw new Error(
+      throw new (j.error.status === 'NOT_FOUND' ? NotFoundError : Error)(
         `${url.split('?')[0]?.split('/v1/')[1] ?? url}: ${j.error.status ?? j.error.code} ${String(j.error.message ?? '').slice(0, 120)}`,
       );
     return j;

@@ -444,6 +444,43 @@ describe('JobDO', () => {
     expect(added).toHaveLength(300);
   });
 
+  it('skips the like of a song YouTube no longer has, on the first pass and on a re-drive, and finishes', async () => {
+    const LIKE = (id: string) => ({
+      path: (p: string) => p.startsWith('/youtubei/v1/like/like'),
+      method: 'POST' as const,
+      body: (b: string) => JSON.parse(b).target.videoId === id,
+    });
+    const gone = { error: { code: 404, status: 'NOT_FOUND', message: 'Requested entity was not found.' } };
+    const [ok, dead, later] = ['aaaaaaaaaaa', 'bbbbbbbbbbb', 'ccccccccccc'];
+    sp()
+      .intercept({ path: (p) => p.startsWith('/v1/me/tracks') })
+      .reply(200, { total: 3, next: null, items: [entry('t1', 'One'), entry('t2', 'Two'), entry('t3', 'Three')] });
+    await env.MATCH_CACHE.put('m1:aphex twin|one', ok!);
+    await env.MATCH_CACHE.put('m1:aphex twin|two', dead!);
+    await env.MATCH_CACHE.put('m1:aphex twin|three', later!);
+    data().intercept(CREATE).reply(200, { id: 'PLnew' });
+    tv().intercept(EDIT).reply(200, captureAdds);
+    tv().intercept(LIKE(ok!)).reply(200, {});
+    tv().intercept(LIKE(dead!)).reply(404, gone); // once: a second ask for it would be an un-mocked fetch
+    tv().intercept(LIKE(later!)).reply(200, {}); // accepted, but missing from the read-back
+    tv().intercept(LIKE(later!)).reply(404, gone); // gone by the re-drive
+    const readBack = (list: string) => ({ ...READBACK, path: (p: string) => p.includes(`playlistId=${list}`) });
+    data()
+      .intercept(readBack('PLnew'))
+      .reply(200, () => pageOf(added))
+      .times(2);
+    data()
+      .intercept(readBack('LL'))
+      .reply(200, pageOf([ok!]))
+      .times(2);
+    const p = payload(id);
+    await stub.start({ ...p, selection: { ...p.selection, liked: true, likedCount: 3, playlists: [] } });
+    await settle(stub);
+    const v = (await stub.view())!;
+    expect(v.status).toBe('done');
+    expect(v.totals).toMatchObject({ tracks: 3, moved: 3, review: 0 }); // all three are in the mirror playlist
+  });
+
   it('reads the built-in demo library when the job carries demo tokens', async () => {
     const p = payload(id);
     p.spotify = demoTokens('deadbeef'.repeat(4));

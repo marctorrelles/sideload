@@ -6,7 +6,7 @@ import type { Env } from './env';
 import { seal, open } from './crypto';
 import { Spotify, SpotifyError, toTrack, type Tokens } from './spotify';
 import { refreshGoogle, GoogleError } from './google';
-import { InnerTube, ThrottleError, AuthError, NoChannelError } from './innertube';
+import { InnerTube, ThrottleError, AuthError, NoChannelError, NotFoundError } from './innertube';
 import { buildQuery, cacheKey, pickBest, similarity } from './match';
 import { toCsv } from './csv';
 import type {
@@ -31,6 +31,16 @@ export interface StartPayload {
   google: { access: string; refresh: string; expiresAt: number };
   selection: Selection;
 }
+
+/** True once the write went through, false when YouTube no longer has its target. Any other error still throws. */
+const unlessGone = (write: Promise<unknown>): Promise<boolean> =>
+  write.then(
+    () => true,
+    (e) => {
+      if (e instanceof NotFoundError) return false;
+      throw e;
+    },
+  );
 
 const TICK_BUDGET_MS = 50_000; // wall-clock per alarm; CPU use is tiny, network wait dominates
 const RECENT = 12; // live feed depth
@@ -757,11 +767,7 @@ export class JobDO extends DurableObject<Env> {
         )
         .toArray() as { id: number; video_id: string }[];
       if (likes.length) {
-        await Promise.all(likes.map((l) => yt.like(l.video_id)));
-        this.setTracks(
-          'liked = 1',
-          likes.map((l) => l.id),
-        );
+        await this.likeSongs(likes, yt);
         return;
       }
     }
@@ -781,7 +787,7 @@ export class JobDO extends DurableObject<Env> {
     for (const pl of new Set(moved.map((t) => t.yt_pl))) inPlaylist.set(pl, await yt.playlistVideoIds(pl));
     const missingAdds = moved.filter((t) => !inPlaylist.get(t.yt_pl)!.has(t.video_id));
     const likedSet = item.kind === 'liked' ? await yt.likedVideoIds() : null;
-    const missingLikes = likedSet ? moved.filter((t) => t.liked && !likedSet.has(t.video_id)) : [];
+    const missingLikes = likedSet ? moved.filter((t) => t.liked === 1 && !likedSet.has(t.video_id)) : [];
     const passes = item.verify_passes + 1;
     console.log(
       JSON.stringify({
@@ -853,13 +859,21 @@ export class JobDO extends DurableObject<Env> {
         CONCURRENCY,
       )
       .toArray() as { id: number; video_id: string }[];
-    if (likes.length) {
-      await Promise.all(likes.map((l) => yt.like(l.video_id)));
-      this.setTracks(
-        'redo = 0',
-        likes.map((l) => l.id),
-      );
-    }
+    if (likes.length) await this.likeSongs(likes, yt);
+  }
+  /** `liked` 1 = sent, 2 = YouTube no longer has the video: it stays in the mirror playlist and verify doesn't ask for its like. */
+  private async likeSongs(songs: { id: number; video_id: string }[], yt: InnerTube): Promise<void> {
+    const sent = await Promise.all(songs.map((s) => unlessGone(yt.like(s.video_id))));
+    const gone = songs.filter((_, i) => !sent[i]);
+    this.setTracks(
+      'liked = 1, redo = 0',
+      songs.filter((_, i) => sent[i]).map((s) => s.id),
+    );
+    this.setTracks(
+      'liked = 2, redo = 0',
+      gone.map((s) => s.id),
+    );
+    for (const s of gone) console.log(JSON.stringify({ evt: 'like_not_found', video: s.video_id }));
   }
   /** Durable Object SQLite binds at most 100 variables per statement, so a long id list goes in chunks. No await in between,
    *  so the chunks still commit together. */
@@ -893,8 +907,7 @@ export class JobDO extends DurableObject<Env> {
           (!item.artist || similarity(h.artists.join(' '), item.artist) >= 0.5),
       );
       const pl = best ? (best.playlistId ?? (await yt.albumPlaylistId(best.browseId))) : null;
-      if (!pl) return fail();
-      await yt.likePlaylist(pl);
+      if (!pl || !(await unlessGone(yt.likePlaylist(pl)))) return fail();
       this.sql.exec("UPDATE item SET status = 'done', yt_id = ? WHERE id = ?", pl, item.id);
       await this.note('entity', `Saved "${item.name}"`, item.artist);
     }

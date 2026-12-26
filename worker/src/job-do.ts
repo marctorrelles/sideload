@@ -449,7 +449,7 @@ export class JobDO extends DurableObject<Env> {
       );
     } else {
       this.sql.exec(
-        "UPDATE track SET status = 'matched', video_id = ?, resolution = ? WHERE id = ?",
+        "UPDATE track SET status = 'matched', video_id = ?, resolution = ?, liked = 0 WHERE id = ?",
         videoId,
         a.action,
         trackId,
@@ -781,7 +781,18 @@ export class JobDO extends DurableObject<Env> {
     const moved = this.sql
       .exec("SELECT id, video_id, liked, yt_pl FROM track WHERE item_id = ? AND status = 'moved'", item.id)
       .toArray() as { id: number; video_id: string; liked: number; yt_pl: string }[];
-    const finishItem = () => this.sql.exec("UPDATE item SET status = 'done' WHERE id = ?", item.id);
+    // A review choice made while this item was being verified is still 'matched': back to writing it, then verify again.
+    const finishItem = () => {
+      const waiting = this.sql
+        .exec("SELECT 1 FROM track WHERE item_id = ? AND status = 'matched' LIMIT 1", item.id)
+        .toArray().length;
+      this.sql.exec(
+        waiting
+          ? "UPDATE item SET status = 'writing', verify_passes = 0 WHERE id = ?"
+          : "UPDATE item SET status = 'done' WHERE id = ?",
+        item.id,
+      );
+    };
     if (!moved.length) return void finishItem();
     const inPlaylist = new Map<string, Set<string>>(); // one read per part
     for (const pl of new Set(moved.map((t) => t.yt_pl))) inPlaylist.set(pl, await yt.playlistVideoIds(pl));

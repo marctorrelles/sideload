@@ -261,6 +261,69 @@ describe('JobDO', () => {
     expect(v.totals.writeFailed).toBe(1);
   });
 
+  it('adds a review choice made while its playlist is being verified', async () => {
+    await stub.start(payload(id));
+    await vi.waitFor(() =>
+      runInDurableObject(stub, (_, state) => {
+        if (!state.storage.sql.exec('SELECT attempt FROM job').one().attempt) throw new Error('first tick not done');
+      }),
+    );
+    await runInDurableObject(stub, (_, state) => {
+      const sql = state.storage.sql;
+      sql.exec("UPDATE item SET fetched = 1, status = 'verifying', yt_id = 'PL1'");
+      sql.exec(`INSERT INTO track (item_id, pos, name, artists, status, video_id, yt_pl)
+        SELECT id, 0, 'One', '["x"]', 'moved', 'aaaaaaaaaaa', 'PL1' FROM item`);
+      sql.exec(`INSERT INTO track (item_id, pos, name, artists, status, reason)
+        SELECT id, 1, 'Two', '["x"]', 'review', 'no_match' FROM item`);
+    });
+    added = ['aaaaaaaaaaa'];
+    const choice = (await stub.view())!.review[0]!;
+    expect(await stub.resolve(choice.id, { action: 'manual', videoId: 'bbbbbbbbbbb' })).toEqual({ ok: true });
+    tv().intercept(EDIT).reply(200, captureAdds);
+    data()
+      .intercept(READBACK)
+      .reply(200, () => pageOf(added))
+      .times(2);
+    await runInDurableObject(stub, (_, state) => {
+      state.storage.sql.exec('UPDATE job SET attempt = 0, throttled_until = 0');
+    });
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await settle(stub);
+    expect(added).toEqual(['aaaaaaaaaaa', 'bbbbbbbbbbb']);
+    expect((await stub.view())!).toMatchObject({ status: 'done', totals: { moved: 2, matched: 0, review: 0 } });
+  });
+
+  it('likes a new pick for a liked song whose first video was gone', async () => {
+    await stub.start(payload(id));
+    await vi.waitFor(() =>
+      runInDurableObject(stub, (_, state) => {
+        if (!state.storage.sql.exec('SELECT attempt FROM job').one().attempt) throw new Error('first tick not done');
+      }),
+    );
+    await runInDurableObject(stub, (_, state) => {
+      const sql = state.storage.sql;
+      sql.exec("UPDATE item SET kind = 'liked', fetched = 1, status = 'verifying', yt_id = 'PL1'");
+      sql.exec(`INSERT INTO track (item_id, pos, name, artists, status, reason, liked)
+        SELECT id, 0, 'One', '["x"]', 'review', 'write_failed', 2 FROM item`);
+    });
+    const choice = (await stub.view())!.review[0]!;
+    expect(await stub.resolve(choice.id, { action: 'manual', videoId: 'bbbbbbbbbbb' })).toEqual({ ok: true });
+    tv().intercept(EDIT).reply(200, captureAdds);
+    tv()
+      .intercept({ path: (p) => p.startsWith('/youtubei/v1/like/like'), method: 'POST' })
+      .reply(200, {}); // afterEach fails the test if this like is never sent
+    data()
+      .intercept(READBACK)
+      .reply(200, () => pageOf(added))
+      .times(2); // the mirror, then the likes
+    await runInDurableObject(stub, (_, state) => {
+      state.storage.sql.exec('UPDATE job SET attempt = 0, throttled_until = 0');
+    });
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await settle(stub);
+    expect((await stub.view())!).toMatchObject({ status: 'done', totals: { moved: 1, review: 0 } });
+  });
+
   it('sends a collapsed match to review instead of silently merging it (D16)', async () => {
     // the measured case: the same song on two albums (two Spotify ids) → one YouTube video
     sp()
